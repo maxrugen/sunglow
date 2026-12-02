@@ -82,11 +82,11 @@ describe('predictEvent() for sunset', () => {
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('daily=aerosol'))).toBe(false);
   });
 
-  it('includes clouds toward the setting sun in the score', async () => {
+  it('collects clouds toward the setting sun without scoring them', async () => {
     const payload = await predictEvent({ latitude: 40.75, longitude: -74.0, event: 'sunset' });
     expect(payload.weatherData.horizonCloud).toBeCloseTo(80);
     expect(payload.weatherData.horizonAzimuthDeg).toBeGreaterThan(270);
-    expect((payload.explanation.factors.horizon as { net: number }).net).toBeLessThan(0);
+    expect(payload.explanation.factors.horizon).toBeUndefined();
   });
 
   it('serves repeat lookups from the cache without refetching', async () => {
