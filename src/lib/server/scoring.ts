@@ -2,11 +2,11 @@
  * Identifies the scoring model behind stored predictions (see sunset_ratings).
  * Bump it whenever a change alters scores, so ratings can be grouped by model.
  *
- * v2: a moderate base for a clear sky, a cloud "canvas" term on top, and the
- * light gates (low cloud overhead, cloud toward the sun) multiplying the whole
- * score. v1 added everything up and saturated: clear skies scored ~90.
+ * v3: the summer-2026 formula again (base 100, additive cloud terms, low-cloud
+ * multiplier; clouds toward the sun not scored). v2 rated clear skies "Fair",
+ * which the ratings contradicted, so it was rolled back.
  */
-export const SCORING_VERSION = 2;
+export const SCORING_VERSION = 3;
 
 export type WeatherData = {
   highCloud: number;
@@ -23,7 +23,10 @@ export type WeatherData = {
   visibilityM?: number;
   dewPointSpreadC?: number;
   pm25UgM3?: number;
-  /** Share (0–100) of the path toward the rising/setting sun blocked by low/mid cloud. */
+  /**
+   * Share (0–100) of the path toward the rising/setting sun blocked by low/mid
+   * cloud. Not scored since v3; kept in rating snapshots for calibration.
+   */
   horizonCloud?: number;
 };
 
@@ -33,54 +36,16 @@ export type Evaluation = {
   confidence: number;
 };
 
-// ── Shared factors ──────────────────────────────────────────────────
+// ── Factors shared by the ground and in-flight models ───────────────
 
-/** A clear sky still gets some color: roughly the middle of "Fair". */
-const CLEAR_SKY_BASE = 45;
-/** What a fully lit cloud canvas adds on top. */
-const CANVAS_WEIGHT = 45;
-
-/** High cloud lit from below: the main canvas, best at 40–70%; a solid sheet is duller. */
-function highCanvas(pct: number): number {
-  if (pct <= 40) return Math.max(0, pct) / 40;
-  if (pct <= 70) return 1;
-  return 1 - (0.65 * Math.min(pct - 70, 30)) / 30;
+/** High cloud is the main color canvas; net bonus peaks at 60% cover. */
+function highCloudNet(highCloud: number): number {
+  return 30 * (1 - Math.abs(highCloud - 60) / 60) - 15;
 }
 
-/** Mid cloud adds texture, best at 20–50%; a thick mid deck blocks the light instead. */
-function midCanvas(pct: number): number {
-  if (pct <= 20) return Math.max(0, pct) / 20;
-  if (pct <= 50) return 1;
-  return Math.max(0, 1 - (pct - 50) / 40);
-}
-
-/** 0–1: how much cloud there is for the low sun to color. */
-function canvasFactor(highCloud: number, midCloud: number, midWeight = 0.4): number {
-  return Math.min(1, 0.65 * highCanvas(highCloud) + midWeight * midCanvas(midCloud));
-}
-
-/**
- * Light reaching the sky through the path toward the sun: 1 when clear
- * (≤15% blocked), down to 0.35 when fully blocked. Unknown counts as slightly
- * below clear, since a clear path can't be assumed.
- */
-function horizonFactor(blockingPct: number | undefined): number {
-  if (typeof blockingPct !== 'number') return 0.9;
-  return 1 - 0.65 * Math.min(1, Math.max(0, (blockingPct - 15) / 75));
-}
-
-function horizonState(blockingPct: number | undefined): 'clear' | 'partial' | 'blocked' | 'unknown' {
-  if (typeof blockingPct !== 'number') return 'unknown';
-  if (blockingPct < 15) return 'clear';
-  return blockingPct < 60 ? 'partial' : 'blocked';
-}
-
-/** Low cloud overhead hides the sun near the horizon. */
-function lowCloudMultiplier(lowCloud: number): number {
-  let multiplier = 1;
-  if (lowCloud > 25) multiplier *= 1 - (lowCloud - 25) / 75;
-  if (lowCloud > 80) multiplier *= 0.2;
-  return Math.max(0, multiplier);
+/** Mid cloud adds texture; net bonus peaks at 40% cover. */
+function midCloudNet(midCloud: number): number {
+  return 20 * (1 - Math.abs(midCloud - 40) / 40) - 10;
 }
 
 /** Aerosols only enhance color when the air isn't already humid or hazy. */
@@ -88,15 +53,8 @@ function aerosolAllowed(humidity: number, visibilityM: number | undefined): bool
   return humidity <= 85 && (visibilityM === undefined || visibilityM >= 8000);
 }
 
-/**
- * Moderate aerosols scatter warm light (peak +4 at AOD 0.3); heavy smoke or
- * dust above 0.5 mutes the colors, down to -10.
- */
-function aodAdj(aod: number, allowed: boolean): number {
-  if (aod > 0.5) return -Math.min(10, (aod - 0.5) * 25);
-  if (!allowed || aod <= 0.05) return 0;
-  if (aod <= 0.3) return (4 * (aod - 0.05)) / 0.25;
-  return 4 - (4 * (aod - 0.3)) / 0.2;
+function aodBonus(aod: number, allowed: boolean): number {
+  return aod > 0.15 && aod < 0.4 && allowed ? 10 : 0;
 }
 
 /** Linear penalty for each point above `threshold`. */
@@ -124,8 +82,8 @@ function visibilityPenalty(visibilityM: number | undefined, limitM: number, max:
 /** Rising pressure hints at clearing, falling at incoming weather. */
 function pressureAdj(trendHpa: number | undefined): number {
   if (typeof trendHpa !== 'number') return 0;
-  if (trendHpa > 1) return 2;
-  if (trendHpa < -1) return -2;
+  if (trendHpa > 1) return 3;
+  if (trendHpa < -1) return -3;
   return 0;
 }
 
@@ -133,7 +91,7 @@ function pressureAdj(trendHpa: number | undefined): number {
 function solarAltitudeAdj(deg: number | undefined): number {
   if (typeof deg !== 'number') return 0;
   const dist = Math.abs(deg + 3);
-  return dist <= 5 ? Math.round(3 * (1 - dist / 5)) : 0;
+  return dist <= 5 ? Math.round(6 * (1 - dist / 5)) : 0;
 }
 
 function clampScore(value: number): number {
@@ -160,31 +118,31 @@ export function calculateWithDetails(weatherData: WeatherData): {
     windSpeed10mMs,
     visibilityM,
     dewPointSpreadC,
-    pm25UgM3,
-    horizonCloud
+    pm25UgM3
   } = weatherData;
 
-  const canvas = canvasFactor(highCloud, midCloud);
-  const lowMultiplier = lowCloudMultiplier(lowCloud);
-  const horizon = horizonFactor(horizonCloud);
-  // Both gates decide how much sunlight reaches the sky at all.
-  const light = lowMultiplier * horizon;
+  const netHigh = highCloudNet(highCloud);
+  const netMid = midCloudNet(midCloud);
+  let score = 100 + netHigh + netMid;
 
-  const sky = CLEAR_SKY_BASE + CANVAS_WEIGHT * canvas;
-  let score = sky * light;
-  const lowEffect = sky * horizon * (lowMultiplier - 1);
-  const horizonEffect = sky * (horizon - 1);
+  // Low cloud blocks the sun near the horizon, so it scales the cloud score.
+  let lowMultiplier = 1;
+  let heavyOvercast = false;
+  if (lowCloud > 25) lowMultiplier *= 1 - (lowCloud - 25) / 75;
+  if (lowCloud > 80) {
+    lowMultiplier *= 0.2;
+    heavyOvercast = true;
+  }
+  const beforeLow = score;
+  score *= lowMultiplier;
+  const lowEffect = score - beforeLow;
 
-  // Bonuses only matter if sunlight gets through, so the same gates scale them.
-  // Penalties stay whole: they describe conditions that hurt regardless.
-  const gate = (adj: number) => (adj > 0 ? adj * light : adj);
-
-  const humidityPenalty = excessPenalty(humidity, 75, 0.4);
+  const humidityPenalty = excessPenalty(humidity, 75, 0.5);
   score -= humidityPenalty;
 
   const allowed = aerosolAllowed(humidity, visibilityM);
-  const aerosol = gate(aodAdj(aod, allowed));
-  score += aerosol;
+  const aodAdj = aodBonus(aod, allowed);
+  score += aodAdj;
 
   const precipProbPenalty =
     typeof precipitationProbability === 'number' ? excessPenalty(precipitationProbability, 40, 0.2) : 0;
@@ -198,35 +156,32 @@ export function calculateWithDetails(weatherData: WeatherData): {
 
   let dewSpreadAdj = 0;
   if (typeof dewPointSpreadC === 'number') {
-    if (dewPointSpreadC < 2) dewSpreadAdj = -6;
-    else if (dewPointSpreadC < 5) dewSpreadAdj = -3;
-    else if (dewPointSpreadC > 8) dewSpreadAdj = +1;
+    if (dewPointSpreadC < 2) dewSpreadAdj = -8;
+    else if (dewPointSpreadC < 5) dewSpreadAdj = -4;
+    else if (dewPointSpreadC > 8) dewSpreadAdj = +2;
   }
-  dewSpreadAdj = gate(dewSpreadAdj);
   score += dewSpreadAdj;
 
   let windAdj = 0;
   if (typeof windSpeed10mMs === 'number') {
-    if (windSpeed10mMs < 1) windAdj = -3;
-    else if (windSpeed10mMs <= 6) windAdj = +1;
-    else if (windSpeed10mMs > 10) windAdj = -3;
+    if (windSpeed10mMs < 1) windAdj = -4;
+    else if (windSpeed10mMs <= 6) windAdj = +3;
+    else if (windSpeed10mMs > 10) windAdj = -4;
   }
-  windAdj = gate(windAdj);
   score += windAdj;
 
-  const pressure = gate(pressureAdj(pressureTrendHpa));
+  const pressure = pressureAdj(pressureTrendHpa);
   score += pressure;
 
   let pm25Adj = 0;
   if (typeof pm25UgM3 === 'number') {
     // Moderate particulates help only when the air is otherwise clear.
-    if (pm25UgM3 >= 10 && pm25UgM3 <= 35 && allowed) pm25Adj = +2;
-    else if (pm25UgM3 > 60) pm25Adj = -6;
+    if (pm25UgM3 >= 10 && pm25UgM3 <= 35 && allowed) pm25Adj = +4;
+    else if (pm25UgM3 > 60) pm25Adj = -8;
   }
-  pm25Adj = gate(pm25Adj);
   score += pm25Adj;
 
-  const solarAdj = gate(solarAltitudeAdj(solarAltitudeDeg));
+  const solarAdj = solarAltitudeAdj(solarAltitudeDeg);
   score += solarAdj;
 
   const totalCloudAdj = typeof totalCloud === 'number' && totalCloud > 90 ? -5 : 0;
@@ -235,26 +190,19 @@ export function calculateWithDetails(weatherData: WeatherData): {
   return {
     score: clampScore(score),
     details: {
-      canvas: { factor: Number(canvas.toFixed(2)), net: Math.round(CANVAS_WEIGHT * canvas * light) },
-      highCloud: { value: highCloud, net: Math.round(CANVAS_WEIGHT * 0.65 * highCanvas(highCloud) * light) },
-      midCloud: { value: midCloud, net: Math.round(CANVAS_WEIGHT * 0.4 * midCanvas(midCloud) * light) },
-      lowCloud: { value: lowCloud, multiplier: Number(lowMultiplier.toFixed(2)), effect: Math.round(lowEffect), heavyOvercast: lowCloud > 80 },
+      highCloud: { value: highCloud, net: Math.round(netHigh) },
+      midCloud: { value: midCloud, net: Math.round(netMid) },
+      lowCloud: { value: lowCloud, multiplier: Number(lowMultiplier.toFixed(2)), effect: Math.round(lowEffect), heavyOvercast },
       humidity: { value: humidity, penalty: Math.round(-humidityPenalty) },
-      aod: { value: aod, bonus: Math.round(aerosol) },
+      aod: { value: aod, bonus: aodAdj },
       precipitation: { probability: precipitationProbability, rateMmH: precipitationMmPerHour, penaltyProb: Math.round(-precipProbPenalty), penaltyRate: Math.round(-precipPenalty) },
       visibility: { meters: visibilityM, penalty: Math.round(-visPenalty) },
-      dewSpread: { celsius: dewPointSpreadC, net: Math.round(dewSpreadAdj) },
-      wind: { speedMs: windSpeed10mMs, net: Math.round(windAdj) },
-      pressureTrend: { hPa: pressureTrendHpa, net: Math.round(pressure) },
+      dewSpread: { celsius: dewPointSpreadC, net: dewSpreadAdj },
+      wind: { speedMs: windSpeed10mMs, net: windAdj },
+      pressureTrend: { hPa: pressureTrendHpa, net: pressure },
       totalCloud: { value: totalCloud, net: totalCloudAdj },
-      pm25: { ugm3: pm25UgM3, net: Math.round(pm25Adj) },
-      solarAltitude: { deg: solarAltitudeDeg, net: Math.round(solarAdj) },
-      horizon: {
-        blockingPct: horizonCloud,
-        factor: Number(horizon.toFixed(2)),
-        state: horizonState(horizonCloud),
-        net: Math.round(horizonEffect),
-      }
+      pm25: { ugm3: pm25UgM3, net: pm25Adj },
+      solarAltitude: { deg: solarAltitudeDeg, net: solarAdj }
     }
   };
 }
@@ -294,17 +242,12 @@ export function evaluate(weatherData: WeatherData, alignedToEvent: boolean, lead
 
 // ── In-flight model ─────────────────────────────────────────────────
 
-/** From cruise altitude the view is above most weather, so a clear sky rates a bit higher. */
-const FLIGHT_CLEAR_BASE = 50;
-const FLIGHT_CANVAS_WEIGHT = 40;
-
 /**
  * In-flight sunrise/sunset scoring: adapts the ground-level model for cruise altitude (~10km).
  *
  * Key differences from ground-level evaluate():
- * - Mid and low clouds are mostly *below* the plane: they form a "carpet"
- *   (mild bonus) rather than blocking the sun; only high cloud is the canvas
- * - No horizon sampling and no PM2.5 (irrelevant at altitude)
+ * - Low clouds are *below* the plane → penalty is inverted to a mild bonus (cloud-top views)
+ * - PM2.5 is irrelevant at altitude → ignored
  * - Humidity, precipitation, visibility and surface wind matter less
  * - Confidence is lower because forecasts are surface-level
  */
@@ -325,21 +268,21 @@ export function evaluateInFlight(weatherData: WeatherData, alignedToEvent: boole
     dewPointSpreadC,
   } = weatherData;
 
-  // Mid cloud below the plane adds texture to the view, but isn't the main canvas.
-  const canvas = canvasFactor(highCloud, midCloud, 0.25);
-  let score = FLIGHT_CLEAR_BASE + FLIGHT_CANVAS_WEIGHT * canvas;
+  const netHigh = highCloudNet(highCloud);
+  const netMid = midCloudNet(midCloud);
+  let score = 100 + netHigh + netMid;
 
   // Low clouds below the plane form a cloud-top canvas instead of blocking the sun.
   let lowCloudAdj = 0;
-  if (lowCloud > 20 && lowCloud <= 70) lowCloudAdj = +3;
-  else if (lowCloud > 70) lowCloudAdj = +2;
+  if (lowCloud > 20 && lowCloud <= 70) lowCloudAdj = +5;
+  else if (lowCloud > 70) lowCloudAdj = +3;
   score += lowCloudAdj;
 
   const humidityPenalty = excessPenalty(humidity, 80, 0.3);
   score -= humidityPenalty;
 
-  const aerosol = aodAdj(aod, aerosolAllowed(humidity, visibilityM));
-  score += aerosol;
+  const aodAdj = aodBonus(aod, aerosolAllowed(humidity, visibilityM));
+  score += aodAdj;
 
   const precipProbPenalty =
     typeof precipitationProbability === 'number' ? excessPenalty(precipitationProbability, 50, 0.15) : 0;
@@ -353,7 +296,7 @@ export function evaluateInFlight(weatherData: WeatherData, alignedToEvent: boole
 
   let dewSpreadAdj = 0;
   if (typeof dewPointSpreadC === 'number') {
-    if (dewPointSpreadC < 2) dewSpreadAdj = -3;
+    if (dewPointSpreadC < 2) dewSpreadAdj = -4;
     else if (dewPointSpreadC > 8) dewSpreadAdj = +1;
   }
   score += dewSpreadAdj;
@@ -367,8 +310,7 @@ export function evaluateInFlight(weatherData: WeatherData, alignedToEvent: boole
   const solarAdj = solarAltitudeAdj(solarAltitudeDeg);
   score += solarAdj;
 
-  // A complete high overcast can put the plane in or under it.
-  const totalCloudAdj = typeof totalCloud === 'number' && totalCloud > 95 && highCloud > 80 ? -5 : 0;
+  const totalCloudAdj = typeof totalCloud === 'number' && totalCloud > 95 ? -3 : 0;
   score += totalCloudAdj;
 
   let confidence = 80; // baseline lower than ground's 90
@@ -382,12 +324,11 @@ export function evaluateInFlight(weatherData: WeatherData, alignedToEvent: boole
   return {
     score: clampScore(score),
     details: {
-      canvas: { factor: Number(canvas.toFixed(2)), net: Math.round(FLIGHT_CANVAS_WEIGHT * canvas) },
-      highCloud: { value: highCloud, net: Math.round(FLIGHT_CANVAS_WEIGHT * 0.65 * highCanvas(highCloud)) },
-      midCloud: { value: midCloud, net: Math.round(FLIGHT_CANVAS_WEIGHT * 0.25 * midCanvas(midCloud)) },
+      highCloud: { value: highCloud, net: Math.round(netHigh) },
+      midCloud: { value: midCloud, net: Math.round(netMid) },
       lowCloud: { value: lowCloud, adjustment: lowCloudAdj, note: 'inverted for altitude' },
       humidity: { value: humidity, penalty: Math.round(-humidityPenalty) },
-      aod: { value: aod, bonus: Math.round(aerosol) },
+      aod: { value: aod, bonus: aodAdj },
       precipitation: { probability: precipitationProbability, rateMmH: precipitationMmPerHour, penaltyProb: Math.round(-precipProbPenalty), penaltyRate: Math.round(-precipPenalty) },
       visibility: { meters: visibilityM, penalty: Math.round(-visPenalty) },
       dewSpread: { celsius: dewPointSpreadC, net: dewSpreadAdj },

@@ -37,9 +37,10 @@ describe('ground-level score', () => {
     expect(score).toBeGreaterThanOrEqual(80);
   });
 
-  it('scores near zero under heavy low cloud, even with every bonus present', () => {
+  it('rates heavy low cloud as Poor', () => {
+    // Additive bonuses apply after the low-cloud multiplier, so this stays around 30.
     const score = calculateWithDetails(baseWeather({ lowCloud: 95 })).score;
-    expect(score).toBeLessThan(5);
+    expect(score).toBeLessThan(40);
   });
 
   it('returns 0-100 range', () => {
@@ -90,7 +91,7 @@ describe('calculateWithDetails()', () => {
 
   it('solar altitude at -3° gets maximum bonus', () => {
     const optimal = calculateWithDetails(baseWeather({ solarAltitudeDeg: -3 }));
-    expect((optimal.details.solarAltitude as any).net).toBe(3);
+    expect((optimal.details.solarAltitude as any).net).toBe(6);
   });
 
   it('solar altitude far from -3° gets no bonus', () => {
@@ -100,12 +101,12 @@ describe('calculateWithDetails()', () => {
 
   it('PM2.5 10-35 gives bonus when air is clear', () => {
     const result = calculateWithDetails(baseWeather({ pm25UgM3: 20 }));
-    expect((result.details.pm25 as any).net).toBe(2);
+    expect((result.details.pm25 as any).net).toBe(4);
   });
 
   it('PM2.5 >60 gives penalty', () => {
     const result = calculateWithDetails(baseWeather({ pm25UgM3: 80 }));
-    expect((result.details.pm25 as any).net).toBe(-6);
+    expect((result.details.pm25 as any).net).toBe(-8);
   });
 
   it('score is clamped to 0-100', () => {
@@ -227,66 +228,13 @@ describe('evaluateInFlight()', () => {
   });
 });
 
-describe('horizon factor', () => {
-  const horizon = (horizonCloud?: number) =>
-    calculateWithDetails(baseWeather({ horizonCloud })).details.horizon as { factor: number; state: string; net: number };
-
-  it('keeps full light with a clear path toward the sun', () => {
-    expect(horizon(5)).toMatchObject({ factor: 1, state: 'clear', net: 0 });
-  });
-
-  it('treats an unknown horizon as slightly below clear', () => {
-    expect(horizon(undefined)).toMatchObject({ factor: 0.9, state: 'unknown' });
-  });
-
-  it('scales the whole score down to 35% as the path gets blocked', () => {
-    expect(horizon(60)).toMatchObject({ state: 'blocked' });
-    expect(horizon(60).factor).toBeCloseTo(0.61, 2);
-    expect(horizon(100).factor).toBeCloseTo(0.35, 2);
-    const canvas = { highCloud: 55, midCloud: 30, lowCloud: 5 };
-    const clear = calculateWithDetails(baseWeather({ ...canvas, horizonCloud: 5 })).score;
-    const blocked = calculateWithDetails(baseWeather({ ...canvas, horizonCloud: 95 })).score;
-    expect(blocked).toBeLessThan(clear * 0.5);
-  });
-
-  it('does not affect the in-flight model', () => {
-    const a = evaluateInFlight(baseWeather({ horizonCloud: 100 }), true).score;
-    const b = evaluateInFlight(baseWeather(), true).score;
-    expect(a).toBe(b);
-  });
-});
-
-describe('light gates on bonuses', () => {
-  const nets = (lowCloud: number) => {
-    const d = calculateWithDetails(baseWeather({ lowCloud, horizonCloud: 5 })).details as Record<string, Record<string, number>>;
-    return { aod: d.aod.bonus, wind: d.wind.net, solar: d.solarAltitude.net, multiplier: d.lowCloud.multiplier };
-  };
-
-  it('leaves bonuses whole when low cloud is at most 25% and the horizon is clear', () => {
-    expect(nets(25)).toEqual({ aod: 2, wind: 1, solar: 3, multiplier: 1 });
-  });
-
-  it('scales bonuses by the low-cloud multiplier', () => {
-    const n = nets(55); // multiplier 0.6
-    expect(n.multiplier).toBeCloseTo(0.6);
-    expect(n.aod).toBe(1);
-    expect(n.solar).toBe(2);
-  });
-
-  it('keeps penalties whole', () => {
-    const d = calculateWithDetails(baseWeather({ lowCloud: 95, windSpeed10mMs: 12 })).details as Record<string, Record<string, number>>;
-    expect(d.wind.net).toBe(-3);
-  });
-});
-
-describe('aerosols', () => {
-  const bonus = (aod: number) => (calculateWithDetails(baseWeather({ aod, horizonCloud: 5 })).details.aod as { bonus: number }).bonus;
-
-  it('peaks around AOD 0.3 and turns into a penalty for smoke or dust', () => {
-    expect(bonus(0.05)).toBe(0);
-    expect(bonus(0.3)).toBe(4);
-    expect(bonus(0.5)).toBe(0);
-    expect(bonus(0.9)).toBe(-10);
+describe('clouds toward the sun', () => {
+  it('are not scored (v3)', () => {
+    const blocked = calculateWithDetails(baseWeather({ highCloud: 20, midCloud: 10, horizonCloud: 95 }));
+    const unknown = calculateWithDetails(baseWeather({ highCloud: 20, midCloud: 10 }));
+    expect(blocked.score).toBe(unknown.score);
+    expect(blocked.details.horizon).toBeUndefined();
+    expect(evaluateInFlight(baseWeather({ horizonCloud: 100 }), true).score).toBe(evaluateInFlight(baseWeather(), true).score);
   });
 });
 

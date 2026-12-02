@@ -64,7 +64,7 @@ Generate with `npm run db:generate`; apply each new `drizzle/000N_*.sql` to Neon
 ### Key files
 
 - `src/lib/server/scoring.ts` — `SCORING_VERSION` (bump on any change that alters scores, so stored ratings can be grouped by model), `calculateWithDetails()`, `calculateConfidence()`, `evaluate()`, `evaluateInFlight()`; both models share factor helpers with their own coefficients. `WeatherData` lives here.
-- `src/lib/server/horizon.ts` — sunset azimuth, great-circle sample points, `horizonBlocking()` (low + 0.5 × mid cloud, weighted 0.25/0.4/0.35). Feeds `horizonCloud` into the ground model only; a failed fetch just leaves it out.
+- `src/lib/server/horizon.ts` — sunset azimuth, great-circle sample points, `horizonBlocking()` (low + 0.5 × mid cloud, weighted 0.1/0.45/0.45). `horizonCloud` is collected for rating snapshots but not scored since v3; a failed fetch just leaves it out.
 - `src/lib/server/validate.ts` — `parseLatLon()` (finite, |lat| ≤ 90, |lon| ≤ 180: out-of-range values crash `tz-lookup`), `cleanLabel()`, `validPushKeys()`. Use these for any new route input.
 - `src/lib/server/bounded-cache.ts` — TTL + size-capped in-memory cache used by the prediction and flight endpoints.
 - `src/lib/server/weather.ts` — Open-Meteo fetches, `nearestIndex()`, `compositeAt()` (weights `[0.3, 0.6, 0.1]` over `[idx-1, idx, idx+1]`), `fetchWithRetry()` (retries 5xx/429 only).
@@ -83,4 +83,4 @@ Generate with `npm run db:generate`; apply each new `drizzle/000N_*.sql` to Neon
 - Flight times without an offset are wall-clock times local to each airport. The zone comes from coordinates (`@photostructure/tz-lookup`) because `airports.json` has no zone data. The arrival date is resolved as the first matching local time after departure (flights < 24 h).
 - Flight weather is only available up to 16 days ahead; beyond that the response has no score but still has the seat side.
 - `predictEvent()` is shared by the API route, the deep-link load and the cron, so changes affect alerts too.
-- Scoring v2 (ground): `(45 clear-sky base + 45 × cloud canvas) × light`, where light = low-cloud multiplier × horizon factor. Bonuses are small and scaled by the same light gates; penalties are not. Keep `scoring-scenarios.test.ts` (reference skies → labels) passing, and bump `SCORING_VERSION` for any change that moves scores.
+- Scoring v3 is the summer-2026 formula (base 100 + high/mid cloud terms, × low-cloud multiplier, then additive adjustments; horizon not scored), in ground and flight. v2 (clear sky ≈ 50 "Fair", only a cloud canvas "Great") was rolled back because it contradicted the ratings. Keep `scoring-scenarios.test.ts` (reference skies → labels) passing, and bump `SCORING_VERSION` for any change that moves scores.
